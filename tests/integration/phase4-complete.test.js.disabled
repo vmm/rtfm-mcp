@@ -1,0 +1,628 @@
+/**
+ * Phase 4 Complete Integration Tests
+ * Tests all advanced features and optimizations
+ */
+
+import { jest, describe, beforeAll, afterAll, beforeEach, test, expect } from '@jest/globals';
+import fs from 'fs/promises';
+import path from 'path';
+
+// Mock devices for testing
+const MOCK_DEVICES = [
+  {
+    id: 'test-device-1',
+    name: 'Native Instruments Maschine MK3',
+    manufacturer: 'Native Instruments',
+    model: 'Maschine MK3',
+    type: 'midi_controller',
+    connectionType: 'usb',
+    isConnected: true,
+    lastSeen: new Date()
+  },
+  {
+    id: 'test-device-2', 
+    name: 'Novation Launchpad Pro',
+    manufacturer: 'Novation',
+    model: 'Launchpad Pro',
+    type: 'midi_controller',
+    connectionType: 'usb',
+    isConnected: false,
+    lastSeen: new Date()
+  }
+];
+
+// Mock manual content for testing
+const MOCK_MANUAL_CONTENT = `
+# Device Manual
+
+## Chapter 1: Getting Started
+This device is designed for music production and live performance.
+
+## Chapter 2: Features
+Key features include:
+- MIDI control
+- Velocity sensitive pads
+- RGB LED feedback
+- USB bus powered
+
+## Chapter 3: Setup
+1. Connect device via USB
+2. Install drivers if required
+3. Configure in your DAW
+
+## Chapter 4: Advanced Features
+Advanced features include custom mapping and integration with production software.
+`;
+
+describe('Phase 4 Complete System Integration Tests', () => {
+  let testDataDir;
+  let mockConfig;
+
+  beforeAll(async () => {
+    // Setup test environment
+    testDataDir = './test-data';
+    await fs.mkdir(testDataDir, { recursive: true });
+    await fs.mkdir(`${testDataDir}/manuals`, { recursive: true });
+    await fs.mkdir(`${testDataDir}/cache`, { recursive: true });
+    await fs.mkdir(`${testDataDir}/chromadb`, { recursive: true });
+
+    // Create test config
+    mockConfig = {
+      device: {
+        scanInterval: 1000,
+        includeTypes: ['midi', 'audio'],
+        autoRefresh: false,
+        deviceTimeout: 5000
+      },
+      manual: {
+        localPaths: [`${testDataDir}/manuals`],
+        autoMatch: true,
+        matchConfidenceThreshold: 0.7,
+        searchStrategies: ['local', 'manufacturer', 'database'],
+        cacheDuration: 60000,
+        supportedFormats: ['pdf', 'html', 'txt', 'md']
+      },
+      vectordb: {
+        provider: 'chromadb',
+        chromadb: {
+          path: `${testDataDir}/chromadb`,
+          persistDirectory: true,
+          collectionName: 'test-manuals'
+        }
+      },
+      embedding: {
+        provider: 'openai',
+        model: 'text-embedding-3-small',
+        chunkSize: 500,
+        chunkOverlap: 50,
+        maxTokens: 8191
+      },
+      llm: {
+        provider: 'openai',
+        model: 'gpt-4',
+        temperature: 0.3,
+        maxTokens: 2000,
+        localModels: {
+          enabled: false,
+          endpoint: 'http://localhost:11434',
+          model: 'llama2'
+        }
+      },
+      logging: {
+        level: 'warn',
+        file: `${testDataDir}/test.log`
+      },
+      mcp: {
+        name: 'test-rtfm-mcp',
+        version: '0.1.0'
+      }
+    };
+
+    // Create test manual files
+    await fs.writeFile(
+      `${testDataDir}/manuals/native-instruments-maschine-mk3-manual.md`,
+      MOCK_MANUAL_CONTENT
+    );
+
+    // Create a mock PDF manual (empty file for testing)
+    await fs.writeFile(
+      `${testDataDir}/manuals/novation-launchpad-pro-guide.pdf`,
+      Buffer.from('Mock PDF content')
+    );
+  });
+
+  afterAll(async () => {
+    // Cleanup test data
+    try {
+      await fs.rm(testDataDir, { recursive: true, force: true });
+    } catch (error) {
+      console.warn('Failed to cleanup test data:', error.message);
+    }
+  });
+
+  describe('Cache Manager Tests', () => {
+    let CacheManager;
+    let cacheManager;
+
+    beforeAll(async () => {
+      const { CacheManager: CM } = await import('../../src/cache/manager.js');
+      CacheManager = CM;
+    });
+
+    beforeEach(async () => {
+      cacheManager = new CacheManager(mockConfig);
+    });
+
+    afterEach(async () => {
+      await cacheManager?.stop();
+    });
+
+    test('should cache and retrieve data', async () => {
+      const testData = { test: 'data', timestamp: Date.now() };
+      
+      await cacheManager.set('test-key', testData);
+      const retrieved = await cacheManager.get('test-key');
+      
+      expect(retrieved).toEqual(testData);
+    });
+
+    test('should handle cache expiration', async () => {
+      const testData = { expires: 'soon' };
+      
+      await cacheManager.set('expire-test', testData, { ttl: 100 }); // 100ms
+      
+      // Should be available immediately
+      let retrieved = await cacheManager.get('expire-test');
+      expect(retrieved).toEqual(testData);
+      
+      // Wait for expiration
+      await new Promise(resolve => setTimeout(resolve, 150));
+      
+      // Should be expired
+      retrieved = await cacheManager.get('expire-test');
+      expect(retrieved).toBeNull();
+    });
+
+    test('should provide cache statistics', async () => {
+      await cacheManager.set('stats-test-1', { data: 1 });
+      await cacheManager.set('stats-test-2', { data: 2 });
+      
+      const stats = cacheManager.getStats();
+      
+      expect(stats.totalEntries).toBeGreaterThanOrEqual(2);
+      expect(stats.hitRate).toBeGreaterThanOrEqual(0);
+      expect(stats.totalSize).toBeGreaterThan(0);
+    });
+
+    test('should invalidate patterns', async () => {
+      await cacheManager.set('query:device1:test1', { result: 1 });
+      await cacheManager.set('query:device1:test2', { result: 2 });
+      await cacheManager.set('query:device2:test1', { result: 3 });
+      await cacheManager.set('other:data', { result: 4 });
+      
+      const invalidated = await cacheManager.invalidatePattern(/^query:device1:/);
+      
+      expect(invalidated).toBe(2);
+      
+      // Should still have device2 and other data
+      expect(await cacheManager.get('query:device2:test1')).toEqual({ result: 3 });
+      expect(await cacheManager.get('other:data')).toEqual({ result: 4 });
+      
+      // Device1 queries should be gone
+      expect(await cacheManager.get('query:device1:test1')).toBeNull();
+      expect(await cacheManager.get('query:device1:test2')).toBeNull();
+    });
+  });
+
+  describe('Performance Monitor Tests', () => {
+    let PerformanceMonitor, CacheManager;
+    let performanceMonitor, cacheManager;
+
+    beforeAll(async () => {
+      const { PerformanceMonitor: PM } = await import('../../src/performance/monitor.js');
+      const { CacheManager: CM } = await import('../../src/cache/manager.js');
+      PerformanceMonitor = PM;
+      CacheManager = CM;
+    });
+
+    beforeEach(async () => {
+      cacheManager = new CacheManager(mockConfig);
+      performanceMonitor = new PerformanceMonitor(mockConfig, cacheManager);
+    });
+
+    afterEach(async () => {
+      performanceMonitor?.stop();
+      await cacheManager?.stop();
+    });
+
+    test('should measure operation performance', async () => {
+      const result = await performanceMonitor.measureAsync(
+        'test-operation',
+        async () => {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          return 'test-result';
+        }
+      );
+      
+      expect(result).toBe('test-result');
+      
+      const metrics = performanceMonitor.getMetrics('test-operation');
+      expect(metrics).toHaveLength(1);
+      expect(metrics[0].operation).toBe('test-operation');
+      expect(metrics[0].duration).toBeGreaterThanOrEqual(100);
+      expect(metrics[0].success).toBe(true);
+    });
+
+    test('should handle batch processing', async () => {
+      const items = [1, 2, 3, 4, 5];
+      let processedCount = 0;
+      
+      const results = await performanceMonitor.processBatch(
+        items,
+        async (item) => {
+          processedCount++;
+          await new Promise(resolve => setTimeout(resolve, 10));
+          return item * 2;
+        },
+        {
+          batchSize: 2,
+          concurrency: 2,
+          retryAttempts: 1,
+          progressCallback: (progress) => {
+            expect(progress.percentage).toBeGreaterThanOrEqual(0);
+            expect(progress.percentage).toBeLessThanOrEqual(100);
+          }
+        }
+      );
+      
+      expect(results).toEqual([2, 4, 6, 8, 10]);
+      expect(processedCount).toBe(5);
+    });
+
+    test('should provide system metrics', async () => {
+      const metrics = await performanceMonitor.getSystemMetrics();
+      
+      expect(metrics).toHaveProperty('memory');
+      expect(metrics).toHaveProperty('cache');
+      expect(metrics).toHaveProperty('operations');
+      expect(metrics).toHaveProperty('timestamp');
+      
+      expect(metrics.memory.heapUsed).toBeGreaterThan(0);
+      expect(metrics.cache.hitRate).toBeGreaterThanOrEqual(0);
+    });
+  });
+
+  describe('Advanced Manual Discovery Tests', () => {
+    let AdvancedManualDiscovery, CacheManager, PerformanceMonitor;
+    let discovery, cacheManager, performanceMonitor;
+
+    beforeAll(async () => {
+      const { AdvancedManualDiscovery: AMD } = await import('../../src/manual/discovery.js');
+      const { CacheManager: CM } = await import('../../src/cache/manager.js');
+      const { PerformanceMonitor: PM } = await import('../../src/performance/monitor.js');
+      
+      AdvancedManualDiscovery = AMD;
+      CacheManager = CM;
+      PerformanceMonitor = PM;
+    });
+
+    beforeEach(async () => {
+      cacheManager = new CacheManager(mockConfig);
+      performanceMonitor = new PerformanceMonitor(mockConfig, cacheManager);
+      discovery = new AdvancedManualDiscovery(mockConfig, cacheManager, performanceMonitor);
+    });
+
+    afterEach(async () => {
+      await discovery?.stop();
+      performanceMonitor?.stop();
+      await cacheManager?.stop();
+    });
+
+    test('should discover manuals for device', async () => {
+      const device = MOCK_DEVICES[0];
+      
+      const result = await discovery.discoverManuals(device);
+      
+      expect(result).toHaveProperty('device');
+      expect(result).toHaveProperty('manuals');
+      expect(result).toHaveProperty('sources');
+      expect(result).toHaveProperty('discoveryTime');
+      expect(result).toHaveProperty('lastChecked');
+      
+      expect(result.device.id).toBe(device.id);
+      expect(Array.isArray(result.manuals)).toBe(true);
+      expect(Array.isArray(result.sources)).toBe(true);
+      expect(typeof result.discoveryTime).toBe('number');
+    });
+
+    test('should check for manual updates', async () => {
+      const device = MOCK_DEVICES[0];
+      
+      const updateResult = await discovery.checkForUpdates(device);
+      
+      expect(updateResult).toHaveProperty('hasUpdates');
+      expect(updateResult).toHaveProperty('newManuals');
+      expect(updateResult).toHaveProperty('updatedManuals');
+      expect(updateResult).toHaveProperty('removedManuals');
+      
+      expect(Array.isArray(updateResult.newManuals)).toBe(true);
+      expect(Array.isArray(updateResult.updatedManuals)).toBe(true);
+      expect(Array.isArray(updateResult.removedManuals)).toBe(true);
+    });
+
+    test('should track background tasks', async () => {
+      const device = MOCK_DEVICES[0];
+      
+      // Start a discovery operation
+      const discoveryPromise = discovery.discoverManuals(device);
+      
+      // Check for background tasks
+      const tasks = discovery.getAllBackgroundTasks();
+      expect(Array.isArray(tasks)).toBe(true);
+      
+      // Wait for completion
+      await discoveryPromise;
+      
+      // Task should be completed
+      const completedTasks = discovery.getAllBackgroundTasks()
+        .filter(task => task.status === 'completed');
+      expect(completedTasks.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('Interactive User Service Tests', () => {
+    let InteractiveUserService;
+    let interactiveService;
+
+    beforeAll(async () => {
+      const { InteractiveUserService: IUS } = await import('../../src/ux/interactive-service.js');
+      InteractiveUserService = IUS;
+    });
+
+    beforeEach(() => {
+      interactiveService = new InteractiveUserService(mockConfig);
+    });
+
+    afterEach(() => {
+      interactiveService?.stop();
+    });
+
+    test('should handle user interactions', async () => {
+      const device = MOCK_DEVICES[0];
+      
+      // Start an interaction request
+      const responsePromise = interactiveService.requestManualUrl(device, [
+        'https://example.com/manual1.pdf',
+        'https://example.com/manual2.pdf'
+      ]);
+      
+      // Check for pending interactions
+      const pending = interactiveService.getPendingInteractions();
+      expect(pending.length).toBe(1);
+      expect(pending[0].type).toBe('manual_url_input');
+      
+      // Simulate user response
+      const interaction = pending[0];
+      interactiveService.respondToInteraction(interaction.id, {
+        interactionId: interaction.id,
+        optionId: 'suggested_0',
+        timestamp: new Date()
+      });
+      
+      // Wait for response
+      const result = await responsePromise;
+      expect(result).toBe('https://example.com/manual1.pdf');
+    });
+
+    test('should generate smart suggestions', async () => {
+      const device = MOCK_DEVICES[0];
+      
+      const suggestions = await interactiveService.generateSmartSuggestions(
+        'manual_url',
+        { device }
+      );
+      
+      expect(Array.isArray(suggestions)).toBe(true);
+      expect(suggestions.length).toBeGreaterThan(0);
+      
+      const suggestion = suggestions[0];
+      expect(suggestion).toHaveProperty('id');
+      expect(suggestion).toHaveProperty('type');
+      expect(suggestion).toHaveProperty('suggestion');
+      expect(suggestion).toHaveProperty('reasoning');
+      expect(suggestion).toHaveProperty('confidence');
+    });
+
+    test('should handle error recovery', async () => {
+      const error = new Error('Test error');
+      
+      const recoveryPromise = interactiveService.handleErrorWithRecovery(
+        error,
+        'Test context'
+      );
+      
+      // Get pending interaction
+      const pending = interactiveService.getPendingInteractions();
+      expect(pending.length).toBe(1);
+      expect(pending[0].type).toBe('error_recovery');
+      
+      // Respond with retry
+      const interaction = pending[0];
+      interactiveService.respondToInteraction(interaction.id, {
+        interactionId: interaction.id,
+        optionId: 'retry',
+        timestamp: new Date()
+      });
+      
+      const action = await recoveryPromise;
+      expect(action).toBe('retry');
+    });
+
+    test('should track progress', async () => {
+      const progressEvents = [];
+      
+      interactiveService.on('progress', (event) => {
+        progressEvents.push(event);
+      });
+      
+      // Report some progress
+      interactiveService.reportProgress({
+        operation: 'test-operation',
+        stage: 'starting',
+        progress: 0,
+        message: 'Starting test operation'
+      });
+      
+      interactiveService.reportProgress({
+        operation: 'test-operation',
+        stage: 'processing',
+        progress: 50,
+        message: 'Processing data'
+      });
+      
+      interactiveService.reportProgress({
+        operation: 'test-operation',
+        stage: 'completed',
+        progress: 100,
+        message: 'Operation completed'
+      });
+      
+      expect(progressEvents).toHaveLength(3);
+      expect(progressEvents[0].progress).toBe(0);
+      expect(progressEvents[1].progress).toBe(50);
+      expect(progressEvents[2].progress).toBe(100);
+    });
+
+    test('should manage user preferences', () => {
+      interactiveService.setUserPreference('test-setting', 'test-value');
+      
+      const value = interactiveService.getUserPreference('test-setting');
+      expect(value).toBe('test-value');
+      
+      const defaultValue = interactiveService.getUserPreference('non-existent', 'default');
+      expect(defaultValue).toBe('default');
+    });
+  });
+
+  describe('Cached RAG Pipeline Tests', () => {
+    let CachedRAGPipeline;
+    let pipeline;
+
+    beforeAll(async () => {
+      const { CachedRAGPipeline: CRP } = await import('../../src/rag/cached-pipeline.js');
+      CachedRAGPipeline = CRP;
+    });
+
+    beforeEach(async () => {
+      pipeline = new CachedRAGPipeline(mockConfig);
+    });
+
+    afterEach(async () => {
+      await pipeline?.stop();
+    });
+
+    test('should initialize without errors', async () => {
+      // Skip actual initialization to avoid external dependencies
+      expect(pipeline).toBeDefined();
+      expect(typeof pipeline.query).toBe('function');
+      expect(typeof pipeline.searchAllManuals).toBe('function');
+      expect(typeof pipeline.getPerformanceStats).toBe('function');
+    });
+
+    test('should handle batch queries', async () => {
+      const queries = [
+        { deviceId: 'device1', query: 'How to setup?' },
+        { deviceId: 'device1', query: 'What are the features?' },
+        { deviceId: 'device2', query: 'Troubleshooting guide' }
+      ];
+      
+      // Mock the underlying pipeline methods to avoid external dependencies
+      const originalQuery = pipeline.query;
+      pipeline.query = jest.fn().mockResolvedValue({
+        answer: 'Mock answer',
+        sources: [],
+        confidence: 0.8,
+        deviceId: 'mock',
+        query: 'mock'
+      });
+      
+      const results = await pipeline.batchQuery(queries, { concurrency: 2 });
+      
+      expect(Array.isArray(results)).toBe(true);
+      expect(results).toHaveLength(3);
+      expect(pipeline.query).toHaveBeenCalledTimes(3);
+      
+      // Restore original method
+      pipeline.query = originalQuery;
+    });
+
+    test('should provide performance statistics', async () => {
+      const stats = await pipeline.getPerformanceStats();
+      
+      expect(stats).toHaveProperty('system');
+      expect(stats).toHaveProperty('cache');
+      expect(stats).toHaveProperty('performance');
+    });
+  });
+
+  describe('End-to-End Integration Tests', () => {
+    test('should handle complete device workflow', async () => {
+      // This would test the complete workflow:
+      // 1. Device discovery
+      // 2. Manual discovery  
+      // 3. Manual fetching
+      // 4. Manual indexing
+      // 5. RAG querying
+      // 6. User interaction handling
+      
+      const device = MOCK_DEVICES[0];
+      
+      // For now, just verify the components can be imported and instantiated
+      const { CacheManager } = await import('../../src/cache/manager.js');
+      const { PerformanceMonitor } = await import('../../src/performance/monitor.js');
+      const { AdvancedManualDiscovery } = await import('../../src/manual/discovery.js');
+      const { InteractiveUserService } = await import('../../src/ux/interactive-service.js');
+      const { CachedRAGPipeline } = await import('../../src/rag/cached-pipeline.js');
+      
+      const cache = new CacheManager(mockConfig);
+      const monitor = new PerformanceMonitor(mockConfig, cache);
+      const discovery = new AdvancedManualDiscovery(mockConfig, cache, monitor);
+      const userService = new InteractiveUserService(mockConfig);
+      const ragPipeline = new CachedRAGPipeline(mockConfig);
+      
+      // Verify all components are properly instantiated
+      expect(cache).toBeDefined();
+      expect(monitor).toBeDefined();
+      expect(discovery).toBeDefined();
+      expect(userService).toBeDefined();
+      expect(ragPipeline).toBeDefined();
+      
+      // Cleanup
+      await discovery.stop();
+      userService.stop();
+      monitor.stop();
+      await cache.stop();
+      await ragPipeline.stop();
+    });
+
+    test('should handle error scenarios gracefully', async () => {
+      const { InteractiveUserService } = await import('../../src/ux/interactive-service.js');
+      const { ErrorMessageFormatter } = await import('../../src/ux/interactive-service.js');
+      
+      const userService = new InteractiveUserService(mockConfig);
+      
+      // Test error formatting
+      const mockError = new Error('Test error message');
+      const formattedMessage = ErrorMessageFormatter.formatError(mockError, 'Test context');
+      expect(formattedMessage).toContain('Test context');
+      expect(formattedMessage).toContain('Test error message');
+      
+      // Test recovery suggestions
+      const suggestions = ErrorMessageFormatter.suggestRecoveryActions(mockError);
+      expect(Array.isArray(suggestions)).toBe(true);
+      expect(suggestions.length).toBeGreaterThan(0);
+      
+      userService.stop();
+    });
+  });
+});

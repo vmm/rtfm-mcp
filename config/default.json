@@ -1,0 +1,59 @@
+{
+  "device": {
+    "scanInterval": 5000,
+    "timeout": 3000,
+    "retryAttempts": 3
+  },
+  "manual": {
+    "localPaths": [
+      "./data/manuals/local",
+      "./docs",
+      "./manuals"
+    ],
+    "supportedFormats": ["pdf", "txt", "md", "html"],
+    "downloadTimeout": 30000,
+    "maxFileSize": 104857600,
+    "autoMatch": true,
+    "matchConfidenceThreshold": 0.6,
+    "searchStrategies": ["local", "manufacturer", "database", "llm"],
+    "cacheDuration": 3600000
+  },
+  "vectordb": {
+    "provider": "chromadb",
+    "chromadb": {
+      "serverUrl": "http://localhost:8000",
+      "collectionName": "audio_device_manuals"
+    },
+    "pinecone": {
+      "apiKey": "${PINECONE_API_KEY}",
+      "environment": "${PINECONE_ENVIRONMENT}",
+      "indexName": "audio-devices"
+    }
+  },
+  "embedding": {
+    "provider": "openai",
+    "model": "text-embedding-3-small",
+    "batchSize": 100,
+    "chunkSize": 1000,
+    "chunkOverlap": 200
+  },
+  "llm": {
+    "provider": "openai",
+    "model": "gpt-4",
+    "temperature": 0.1,
+    "maxTokens": 4000,
+    "localModels": {
+      "enabled": false,
+      "endpoint": "http://localhost:11434",
+      "model": "llama2"
+    }
+  },
+  "logging": {
+    "level": "info",
+    "file": "/tmp/mcp-server.log"
+  },
+  "mcp": {
+    "name": "enhanced-rtfm-mcp",
+    "version": "1.0.0"
+  }
+}
